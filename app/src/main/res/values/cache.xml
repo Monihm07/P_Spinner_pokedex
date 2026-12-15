@@ -1,0 +1,8 @@
+<resources>
+    <!--  Datos recién descargados de WikiDex  -->
+    <string name="estado_fecha_red">Actualizado desde WikiDex: %1$s</string>
+    <!--  Datos tomados de la caché o de la memoria del ViewModel  -->
+    <string name="estado_fecha_cache">Datos guardados en el dispositivo. Última actualización: %1$s</string>
+    <!--  No hubo conexión o falló la descarga, pero existe una caché  -->
+    <string name="aviso_sin_conexion_cache">Sin conexión. Se muestran los datos guardados el %1$s</string>
+</resources>

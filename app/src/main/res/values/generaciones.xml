@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="generaciones">
+        <item>Todas las generaciones</item>
+        <item>1.ª generación · Kanto (1–151)</item>
+        <item>2.ª generación · Johto (152–251)</item>
+        <item>3.ª generación · Hoenn (252–386)</item>
+        <item>4.ª generación · Sinnoh (387–493)</item>
+        <item>5.ª generación · Teselia (494–649)</item>
+        <item>6.ª generación · Kalos (650–721)</item>
+        <item>7.ª generación · Alola (722–809)</item>
+        <item>8.ª generación · Galar (810–905)</item>
+        <item>9.ª generación · Paldea (906–1025)</item>
+    </string-array>
+
+    <string name="estado_generacion">Mostrando %1$d de %2$d Pokémon</string>
+</resources>

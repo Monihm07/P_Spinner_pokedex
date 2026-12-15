@@ -119,6 +119,17 @@
                       de la lista se asigna en Java (ver MainActivity).
                     -->
                     <Spinner
+                        android:id="@+id/spinnerGeneracion"
+                        android:layout_width="match_parent"
+                        android:layout_height="@dimen/alto_spinner"
+                        android:layout_marginTop="12dp"
+                        android:background="@drawable/bg_spinner_outlined"
+                        android:dropDownWidth="match_parent"
+                        android:enabled="false"
+                        android:popupBackground="?attr/popupMenuBackground"
+                        android:spinnerMode="dropdown"
+                        app:overlapAnchor="false" />
+                    <Spinner
                         android:id="@+id/spinnerPokemon"
                         android:layout_width="match_parent"
                         android:layout_height="@dimen/alto_spinner"
@@ -129,6 +140,7 @@
                         android:popupBackground="?attr/popupMenuBackground"
                         android:spinnerMode="dropdown"
                         app:overlapAnchor="false" />
+
 
                     <!-- Botón tonal (énfasis medio): reabre la ficha elegida -->
                     <Button

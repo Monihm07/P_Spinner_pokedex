@@ -15,6 +15,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.PopupWindow;
@@ -27,6 +28,7 @@ import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
+import androidx.lifecycle.ViewModelProvider;
 
 import com.google.android.material.appbar.MaterialToolbar;
 import com.google.android.material.chip.Chip;
@@ -37,22 +39,32 @@ import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
 
 import java.text.Normalizer;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
 /**
  * Pantalla principal de la Pokédex.
  *
- * Flujo: al iniciar descarga de WikiDex la lista de Pokémon y llena el Spinner.
- * Al elegir un Pokémon en el Spinner (o encontrarlo con el buscador) abre una
- * ficha flotante (PopupWindow) y descarga en ella la descripción y la imagen del
- * artículo. Un toque fuera de la ficha la cierra.
+ * Flujo: al iniciar obtiene la lista de Pokémon y llena el Spinner. Al elegir un
+ * Pokémon en el Spinner (o encontrarlo con el buscador) abre una ficha flotante
+ * (PopupWindow) y descarga en ella la descripción y la imagen del artículo. Un
+ * toque fuera de la ficha la cierra.
+ *
+ * MEJORA 1: un segundo Spinner (generación) filtra la lista del Spinner principal.
+ * MEJORA 2: la lista se guarda en un JSON en getCacheDir() (CachePokedex): se usa
+ *           si es reciente o cuando no hay conexión, mostrando su fecha.
+ * MEJORA 3: un ViewModel conserva la lista al girar la pantalla.
  */
 public class MainActivity extends AppCompatActivity
         implements AdapterView.OnItemSelectedListener {
 
     private static final String TAG = "Pokedex"; // etiqueta de los mensajes en Logcat
+
+    // La caché se considera vigente durante 24 horas; después se vuelve a descargar
+    private static final long VIGENCIA_CACHE_MS = 24L * 60 * 60 * 1000;
 
     // Vistas de activity_main.xml
     private View raiz;
@@ -61,6 +73,7 @@ public class MainActivity extends AppCompatActivity
     private TextInputEditText textoBusqueda;
     private Button botonBuscar;
     private Spinner spinnerPokemon;
+    private Spinner spinnerGeneracion;
     private Button botonVerFicha;
     private LinearProgressIndicator indicadorCarga;
     private TextView textoEstado;
@@ -70,6 +83,18 @@ public class MainActivity extends AppCompatActivity
     private final List<Pokemon> pokedex = new ArrayList<>();
     private PokemonSpinnerAdapter adaptador;
     private WikiDexCliente wikidex;
+
+    // Lista completa (sin marcador); «pokedex» solo guarda lo filtrado
+    private final List<Pokemon> catalogo = new ArrayList<>();
+
+    // Rango de números nacionales por generación (índice 0 = todas)
+    private static final int[] GEN_INICIO = {1, 1, 152, 252, 387, 494, 650, 722, 810, 906};
+    private static final int[] GEN_FIN = {9999, 151, 251, 386, 493, 649, 721, 809, 905, 1025};
+
+    // Mejoras 2 y 3: caché en disco, ViewModel y texto con la fecha de los datos
+    private CachePokedex cache;
+    private PokedexViewModel modelo;
+    private String textoFecha = "";
 
     // Ficha flotante abierta (null si no hay) y número de la petición vigente
     private PopupWindow fichaFlotante;
@@ -83,6 +108,9 @@ public class MainActivity extends AppCompatActivity
         setContentView(R.layout.activity_main);
 
         wikidex = new WikiDexCliente();
+        cache = new CachePokedex(this);
+        // El ViewModel es el mismo objeto aunque la Activity se vuelva a crear
+        modelo = new ViewModelProvider(this).get(PokedexViewModel.class);
         enlazarVistas();
 
         // Borde a borde: la raíz deja espacio para las barras del sistema y el teclado
@@ -107,8 +135,9 @@ public class MainActivity extends AppCompatActivity
         configurarBarraSuperior();
         configurarBuscador();
         configurarSpinner();
+        configurarGeneracion();
         configurarCarga();
-        cargarPokedex();
+        cargarPokedex(false); // false: usa ViewModel o caché si es posible
     }
 
     @Override
@@ -125,6 +154,7 @@ public class MainActivity extends AppCompatActivity
         textoBusqueda = findViewById(R.id.textoBusqueda);
         botonBuscar = findViewById(R.id.botonBuscar);
         spinnerPokemon = findViewById(R.id.spinnerPokemon);
+        spinnerGeneracion = findViewById(R.id.spinnerGeneracion);
         botonVerFicha = findViewById(R.id.botonVerFicha);
         indicadorCarga = findViewById(R.id.indicadorCarga);
         textoEstado = findViewById(R.id.textoEstado);
@@ -133,10 +163,10 @@ public class MainActivity extends AppCompatActivity
 
     // ------------------------------------------------------------------ Barra superior
     private void configurarBarraSuperior() {
-        // La acción del menú (app:menu) vuelve a descargar la lista
+        // La acción del menú (app:menu) fuerza una nueva descarga desde WikiDex
         barraSuperior.setOnMenuItemClickListener(item -> {
             if (item.getItemId() == R.id.accion_recargar) {
-                cargarPokedex();
+                cargarPokedex(true);
                 return true;
             }
             return false;
@@ -178,7 +208,8 @@ public class MainActivity extends AppCompatActivity
      * Busca por nombre (completo o parcial, sin distinguir mayúsculas ni acentos)
      * o por número. Selecciona la coincidencia en el Spinner y abre su ficha. Si
      * se vuelve a pulsar Buscar con el mismo texto, avanza a la siguiente
-     * coincidencia (de forma cíclica).
+     * coincidencia (de forma cíclica). La búsqueda se hace dentro de la
+     * generación elegida en el Spinner de generación.
      */
     private void buscarPokemon() {
         Editable editable = textoBusqueda.getText();
@@ -273,48 +304,140 @@ public class MainActivity extends AppCompatActivity
         }
     }
 
-    // ------------------------------------------------------------------ Carga
-    private void configurarCarga() {
-        botonReintentar.setOnClickListener(v -> cargarPokedex());
+    // ------------------------------------------------------------------ Generación
+    private void configurarGeneracion() {
+        ArrayAdapter<CharSequence> adaptadorGen = ArrayAdapter.createFromResource(
+                this, R.array.generaciones, R.layout.item_spinner_seleccion);
+        adaptadorGen.setDropDownViewResource(R.layout.item_spinner_seleccion);
+        spinnerGeneracion.setAdapter(adaptadorGen);
+        spinnerGeneracion.setOnItemSelectedListener(
+                new AdapterView.OnItemSelectedListener() {
+                    @Override
+                    public void onItemSelected(AdapterView<?> padre, View vista,
+                                               int posicion, long id) {
+                        aplicarFiltroGeneracion(posicion);
+                    }
+
+                    @Override
+                    public void onNothingSelected(AdapterView<?> padre) {
+                    }
+                });
     }
 
-    /** Descarga la lista de WikiDex en segundo plano y llena el Spinner. */
-    private void cargarPokedex() {
+    /** Llena el Spinner principal solo con los Pokémon de la generación elegida. */
+    private void aplicarFiltroGeneracion(int generacion) {
+        if (catalogo.isEmpty()) {
+            return; // aún no hay lista
+        }
         cerrarFicha();
+        Pokemon marcador = pokedex.get(0);
+        pokedex.clear();
+        pokedex.add(marcador);
+        for (Pokemon p : catalogo) {
+            if (p.getNumero() >= GEN_INICIO[generacion]
+                    && p.getNumero() <= GEN_FIN[generacion]) {
+                pokedex.add(p);
+            }
+        }
+        adaptador.notifyDataSetChanged();
+        spinnerPokemon.setSelection(0);
+        botonVerFicha.setEnabled(false);
+        // Línea 1: cuántos se muestran. Línea 2: fecha y origen de los datos
+        textoEstado.setText(getString(R.string.estado_generacion,
+                pokedex.size() - 1, catalogo.size()) + "\n" + textoFecha);
+    }
+
+    // ------------------------------------------------------------------ Carga
+    private void configurarCarga() {
+        botonReintentar.setOnClickListener(v -> cargarPokedex(true));
+    }
+
+    /**
+     * Obtiene la lista de Pokémon con este orden de prioridad:
+     *  1. ViewModel: ya está en memoria (por ejemplo, tras girar la pantalla).
+     *  2. Caché JSON en disco, si tiene menos de 24 horas.
+     *  3. WikiDex por Internet; si se guarda con éxito, actualiza la caché.
+     *  4. Si no hay red o falla la descarga, la caché aunque sea antigua.
+     *
+     * @param forzar true cuando el usuario pulsa Recargar o Reintentar: se omiten
+     *               los pasos 1 y 2 y se intenta descargar de nuevo.
+     */
+    private void cargarPokedex(boolean forzar) {
+        cerrarFicha();
+
+        // 1) Memoria: sobrevive al giro de pantalla
+        if (!forzar && modelo.tieneDatos()) {
+            mostrarLista(modelo.getLista(), modelo.getFecha(),
+                    R.string.estado_fecha_cache);
+            return;
+        }
+
+        // 2) Disco: caché reciente
+        final CachePokedex.Contenido guardado = cache.leer();
+        if (!forzar && guardado != null
+                && System.currentTimeMillis() - guardado.fecha < VIGENCIA_CACHE_MS) {
+            mostrarLista(guardado.lista, guardado.fecha, R.string.estado_fecha_cache);
+            return;
+        }
+
+        // 3) Internet (con la caché antigua como respaldo)
         if (!hayConexion()) {
-            mostrarError(getString(R.string.error_sin_conexion));
+            usarCacheOMostrarError(guardado, getString(R.string.error_sin_conexion));
             return;
         }
         indicadorCarga.show();
         textoEstado.setText(R.string.estado_cargando);
         botonReintentar.setVisibility(View.GONE);
         spinnerPokemon.setEnabled(false);
+        spinnerGeneracion.setEnabled(false);
         botonBuscar.setEnabled(false);
 
         wikidex.obtenerPokedex(new WikiDexCliente.Respuesta<List<Pokemon>>() {
             @Override
             public void exito(List<Pokemon> lista) {
-                // Se conserva el marcador y se reemplaza el resto de la lista
-                Pokemon marcador = pokedex.get(0);
-                pokedex.clear();
-                pokedex.add(marcador);
-                pokedex.addAll(lista);
-                adaptador.notifyDataSetChanged();
-                spinnerPokemon.setSelection(0);
-
-                spinnerPokemon.setEnabled(true);
-                botonBuscar.setEnabled(true);
-                indicadorCarga.hide();
-                textoEstado.setText(getString(R.string.estado_listo, lista.size()));
-                barraSuperior.setSubtitle(getResources().getQuantityString(
-                        R.plurals.subtitulo_total, lista.size(), lista.size()));
+                long ahora = System.currentTimeMillis();
+                cache.guardar(lista, ahora);
+                mostrarLista(lista, ahora, R.string.estado_fecha_red);
             }
 
             @Override
             public void error(Exception causa) {
-                mostrarError(getString(R.string.error_carga, causa.getMessage()));
+                usarCacheOMostrarError(guardado,
+                        getString(R.string.error_carga, causa.getMessage()));
             }
         });
+    }
+
+    /** Muestra la caché (aunque sea antigua) si existe; si no, el mensaje de error. */
+    private void usarCacheOMostrarError(CachePokedex.Contenido guardado, String error) {
+        if (guardado != null) {
+            mostrarLista(guardado.lista, guardado.fecha,
+                    R.string.aviso_sin_conexion_cache);
+        } else {
+            mostrarError(error);
+        }
+    }
+
+    /** Pone la lista en pantalla, la guarda en el ViewModel y anota su fecha. */
+    private void mostrarLista(List<Pokemon> lista, long fecha, int textoOrigen) {
+        String fechaTexto = new SimpleDateFormat("dd/MM/yyyy HH:mm",
+                Locale.getDefault()).format(new Date(fecha));
+        textoFecha = getString(textoOrigen, fechaTexto);
+
+        modelo.guardar(lista, fecha);
+        catalogo.clear();
+        catalogo.addAll(lista);
+
+        spinnerGeneracion.setEnabled(true);
+        aplicarFiltroGeneracion(
+                Math.max(0, spinnerGeneracion.getSelectedItemPosition()));
+
+        spinnerPokemon.setEnabled(true);
+        botonBuscar.setEnabled(true);
+        botonReintentar.setVisibility(View.GONE);
+        indicadorCarga.hide();
+        barraSuperior.setSubtitle(getResources().getQuantityString(
+                R.plurals.subtitulo_total, lista.size(), lista.size()));
     }
 
     private void mostrarError(String mensaje) {
@@ -345,6 +468,7 @@ public class MainActivity extends AppCompatActivity
             Chip chip = new Chip(this);
             chip.setText(tipo);
             chip.setClickable(false);
+            EstiloTipos.aplicar(chip, tipo);
             grupoTipos.addView(chip);
         }
 
@@ -385,30 +509,30 @@ public class MainActivity extends AppCompatActivity
 
         wikidex.obtenerDetalle(pokemon.getNombre(),
                 new WikiDexCliente.Respuesta<DetallePokemon>() {
-            @Override
-            public void exito(DetallePokemon detalle) {
-                if (solicitud != solicitudActual) {
-                    return; // la ficha se cerró o ya se abrió otra
-                }
-                progreso.setVisibility(View.GONE); // GONE: no deja hueco en la ficha
-                descripcion.setText(detalle.getDescripcion().isEmpty()
-                        ? getString(R.string.ficha_sin_descripcion)
-                        : detalle.getDescripcion());
-                configurarAcciones(botonWikidex, detalle.getUrlPagina());
-                if (detalle.getUrlImagen() != null) {
-                    cargarImagen(pokemon, detalle.getUrlImagen(), imagen, solicitud);
-                }
-            }
+                    @Override
+                    public void exito(DetallePokemon detalle) {
+                        if (solicitud != solicitudActual) {
+                            return; // la ficha se cerró o ya se abrió otra
+                        }
+                        progreso.setVisibility(View.GONE); // GONE: no deja hueco en la ficha
+                        descripcion.setText(detalle.getDescripcion().isEmpty()
+                                ? getString(R.string.ficha_sin_descripcion)
+                                : detalle.getDescripcion());
+                        configurarAcciones(botonWikidex, detalle.getUrlPagina());
+                        if (detalle.getUrlImagen() != null) {
+                            cargarImagen(pokemon, detalle.getUrlImagen(), imagen, solicitud);
+                        }
+                    }
 
-            @Override
-            public void error(Exception causa) {
-                if (solicitud == solicitudActual) {
-                    progreso.setVisibility(View.GONE);
-                    descripcion.setText(
-                            getString(R.string.ficha_error, causa.getMessage()));
-                }
-            }
-        });
+                    @Override
+                    public void error(Exception causa) {
+                        if (solicitud == solicitudActual) {
+                            progreso.setVisibility(View.GONE);
+                            descripcion.setText(
+                                    getString(R.string.ficha_error, causa.getMessage()));
+                        }
+                    }
+                });
     }
 
     /** Segunda petición: la miniatura del artículo. */
